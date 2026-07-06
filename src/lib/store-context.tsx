@@ -1,5 +1,5 @@
 import { createContext, useCallback, useEffect, useState, type ReactNode } from "react";
-import { supabase } from "@/lib/supabase";
+import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
 import type { InventoryItem, PurchaseRecord, Supplier } from "@/types/inventory";
 import type { Customer, CustomerOrder, FeedbackRecord, Promotion } from "@/types/crm";
@@ -20,6 +20,10 @@ export interface StoreContextValue {
 }
 
 export const StoreContext = createContext<StoreContextValue | undefined>(undefined);
+
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof ApiError ? err.message : fallback;
+}
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
@@ -42,26 +46,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     setLoading(true);
-    const [
-      { data: supplierRows },
-      { data: itemRows },
-      { data: purchaseRows },
-      { data: customerRows },
-      { data: orderRows },
-      { data: feedbackRows },
-      { data: promotionRows },
-    ] = await Promise.all([
-      supabase.from("suppliers").select("*").order("name"),
-      supabase.from("inventory_items").select("*").order("name"),
-      supabase.from("purchase_records").select("*").order("date", { ascending: false }),
-      supabase.from("customers").select("*").order("name"),
-      supabase.from("customer_orders").select("*").order("date", { ascending: false }),
-      supabase.from("feedback_records").select("*").order("date", { ascending: false }),
-      supabase.from("promotions").select("*"),
-    ]);
+
+    let data;
+    try {
+      data = await api.getStoreData();
+    } catch (err) {
+      console.error("Failed to load store data", err);
+      setLoading(false);
+      return;
+    }
 
     setSuppliers(
-      (supplierRows ?? []).map((s) => ({
+      data.suppliers.map((s) => ({
         id: s.id,
         name: s.name,
         contact: s.contact,
@@ -75,7 +71,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     );
 
     setInventory(
-      (itemRows ?? []).map((i) => ({
+      data.inventory_items.map((i) => ({
         id: i.id,
         name: i.name,
         category: i.category as InventoryItem["category"],
@@ -89,7 +85,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     );
 
     setPurchaseHistory(
-      (purchaseRows ?? []).map((p) => ({
+      data.purchase_records.map((p) => ({
         id: p.id,
         itemId: p.item_id,
         supplierId: p.supplier_id ?? "",
@@ -102,7 +98,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     );
 
     const ordersByCustomer = new Map<string, CustomerOrder[]>();
-    for (const o of orderRows ?? []) {
+    for (const o of data.customer_orders) {
       const list = ordersByCustomer.get(o.customer_id) ?? [];
       list.push({
         id: o.id,
@@ -115,14 +111,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     const feedbackByCustomer = new Map<string, FeedbackRecord[]>();
-    for (const f of feedbackRows ?? []) {
+    for (const f of data.feedback_records) {
       const list = feedbackByCustomer.get(f.customer_id) ?? [];
       list.push({ id: f.id, orderId: f.order_id ?? "", date: f.date, rating: f.rating, comment: f.comment });
       feedbackByCustomer.set(f.customer_id, list);
     }
 
     setCustomers(
-      (customerRows ?? []).map((c) => ({
+      data.customers.map((c) => ({
         id: c.id,
         name: c.name,
         email: c.email,
@@ -138,7 +134,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     );
 
     setPromotions(
-      (promotionRows ?? []).map((p) => ({
+      data.promotions.map((p) => ({
         id: p.id,
         title: p.title,
         description: p.description,
@@ -162,57 +158,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const submitOrder: StoreContextValue["submitOrder"] = async (records) => {
     if (!user) return;
-
-    const { data: inserted, error } = await supabase
-      .from("purchase_records")
-      .insert(
-        records.map((r) => ({
-          organization_id: user.organizationId,
-          item_id: r.itemId,
-          supplier_id: r.supplierId,
-          date: r.date,
-          expected_delivery: r.expectedDelivery,
-          quantity: r.quantity,
-          unit_price: r.unitPrice,
-          delivered: false,
-        })),
-      )
-      .select("*");
-
-    if (error || !inserted) {
-      console.error("Failed to submit order", error);
+    try {
+      await api.submitOrder(records);
+    } catch (err) {
+      console.error("Failed to submit order", err);
       return;
     }
-
-    // Mirror the same "latest order updates on-hand stock" behavior the
-    // mock version had, applied per item across all lines just inserted.
-    const byItem = new Map<string, { qty: number; price: number; supplierId: string }>();
-    for (const r of inserted) {
-      const existing = byItem.get(r.item_id) ?? { qty: 0, price: r.unit_price, supplierId: r.supplier_id ?? "" };
-      existing.qty += Number(r.quantity);
-      existing.price = Number(r.unit_price);
-      existing.supplierId = r.supplier_id ?? existing.supplierId;
-      byItem.set(r.item_id, existing);
-    }
-
-    await Promise.all(
-      Array.from(byItem.entries()).map(([itemId, { qty, price, supplierId }]) => {
-        const current = inventory.find((i) => i.id === itemId);
-        if (!current) return Promise.resolve();
-        return supabase
-          .from("inventory_items")
-          .update({ quantity: current.quantity + qty, unit_cost: price, supplier_id: supplierId })
-          .eq("id", itemId);
-      }),
-    );
-
     await load();
   };
 
   const markDelivered: StoreContextValue["markDelivered"] = async (id) => {
-    const { error } = await supabase.from("purchase_records").update({ delivered: true }).eq("id", id);
-    if (error) {
-      console.error("Failed to mark delivered", error);
+    try {
+      await api.markDelivered(id);
+    } catch (err) {
+      console.error("Failed to mark delivered", err);
       return;
     }
     setPurchaseHistory((prev) => prev.map((r) => (r.id === id ? { ...r, delivered: true } : r)));
@@ -221,25 +180,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const addInventoryItem: StoreContextValue["addInventoryItem"] = async (item) => {
     if (!user) return "Not signed in.";
 
-    const { data, error } = await supabase
-      .from("inventory_items")
-      .insert({
-        organization_id: user.organizationId,
-        name: item.name,
-        category: item.category,
-        supplier_id: item.supplierId || null,
-        unit: item.unit,
-        quantity: item.quantity,
-        par: item.par,
-        reorder_point: item.reorderPoint,
-        unit_cost: item.unitCost,
-      })
-      .select("*")
-      .single();
-
-    if (error || !data) {
-      console.error("Failed to add inventory item", error);
-      return error?.message ?? "Failed to add item.";
+    let data;
+    try {
+      data = await api.addInventoryItem(item);
+    } catch (err) {
+      console.error("Failed to add inventory item", err);
+      return errorMessage(err, "Failed to add item.");
     }
 
     setInventory((prev) =>
@@ -262,23 +208,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const updateInventoryItem: StoreContextValue["updateInventoryItem"] = async (id, patch) => {
-    const { error } = await supabase
-      .from("inventory_items")
-      .update({
-        name: patch.name,
-        category: patch.category,
-        supplier_id: patch.supplierId || null,
-        unit: patch.unit,
-        quantity: patch.quantity,
-        par: patch.par,
-        reorder_point: patch.reorderPoint,
-        unit_cost: patch.unitCost,
-      })
-      .eq("id", id);
-
-    if (error) {
-      console.error("Failed to update inventory item", error);
-      return error.message;
+    try {
+      await api.updateInventoryItem(id, patch);
+    } catch (err) {
+      console.error("Failed to update inventory item", err);
+      return errorMessage(err, "Failed to update item.");
     }
 
     setInventory((prev) => prev.map((i) => (i.id === id ? { ...patch, id } : i)));
@@ -286,22 +220,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   };
 
   const deleteInventoryItem: StoreContextValue["deleteInventoryItem"] = async (id) => {
-    const { error } = await supabase.from("inventory_items").delete().eq("id", id);
-    if (error) {
-      console.error("Failed to delete inventory item", error);
-      return error.message;
+    try {
+      await api.deleteInventoryItem(id);
+    } catch (err) {
+      console.error("Failed to delete inventory item", err);
+      return errorMessage(err, "Failed to delete item.");
     }
 
-    // Deleting an item cascades to its purchase records in the database.
+    // Deleting an item cascades to its purchase records on the backend.
     setInventory((prev) => prev.filter((i) => i.id !== id));
     setPurchaseHistory((prev) => prev.filter((r) => r.itemId !== id));
     return null;
   };
 
   const activatePromotion: StoreContextValue["activatePromotion"] = async (id) => {
-    const { error } = await supabase.from("promotions").update({ status: "Active" }).eq("id", id);
-    if (error) {
-      console.error("Failed to activate promotion", error);
+    try {
+      await api.activatePromotion(id);
+    } catch (err) {
+      console.error("Failed to activate promotion", err);
       return;
     }
     setPromotions((prev) => prev.map((p) => (p.id === id ? { ...p, status: "Active" } : p)));

@@ -14,4 +14,7 @@ dist-ssr
 .DS_Store
 
 .vercel
-.env*
+
+backend/.venv
+backend/__pycache__
+backend/**/__pycache__

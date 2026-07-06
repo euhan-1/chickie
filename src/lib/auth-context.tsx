@@ -1,6 +1,7 @@
 import { createContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { Session, User } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
+import { api } from "@/lib/api";
 import type { TablesUpdate } from "@/types/database";
 import type { Role, SignUpParams, UserProfile } from "@/types/auth";
 
@@ -65,14 +66,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Fetches (or, on first login after signup, creates) the profile/org for
   // the authenticated Supabase user and syncs it into local state.
   async function syncProfile(authUser: User) {
-    const { data: profile, error } = await supabase
-      .from("profiles")
-      .select("*")
-      .eq("id", authUser.id)
-      .maybeSingle();
-
-    if (error) {
-      console.error("Failed to load profile", error);
+    let profile;
+    try {
+      profile = await api.getMyProfile();
+    } catch (err) {
+      console.error("Failed to load profile", err);
       return;
     }
 
@@ -98,19 +96,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const orgName = meta.pending_org_name ?? `${authUser.email?.split("@")[0] ?? "My"}'s Business`;
     const userName = meta.pending_user_name ?? authUser.email?.split("@")[0] ?? "Owner";
 
-    const { error: rpcError } = await supabase.rpc("create_account", {
-      p_org_name: orgName,
-      p_user_name: userName,
-      p_role: meta.pending_role ?? "owner",
-      p_seed_demo: meta.pending_seed_demo ?? true,
-    });
-    if (rpcError) {
-      console.error("Failed to create account", rpcError);
-      return;
+    try {
+      const { profile: created, seed_warning } = await api.createAccount({
+        orgName,
+        userName,
+        role: meta.pending_role ?? "owner",
+        seedDemo: meta.pending_seed_demo ?? true,
+      });
+      if (seed_warning) console.warn(seed_warning);
+      setUser(mapProfile(created));
+    } catch (err) {
+      console.error("Failed to create account", err);
     }
-
-    const { data: created } = await supabase.from("profiles").select("*").eq("id", authUser.id).maybeSingle();
-    if (created) setUser(mapProfile(created));
   }
 
   useEffect(() => {
@@ -205,9 +202,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (patch.theme !== undefined) dbPatch.theme = patch.theme;
     if (patch.accentColor !== undefined) dbPatch.accent_color = patch.accentColor;
 
-    const { error } = await supabase.from("profiles").update(dbPatch).eq("id", user.id);
-    if (error) {
-      console.error("Failed to update profile", error);
+    try {
+      await api.updateMyProfile(dbPatch);
+    } catch (err) {
+      console.error("Failed to update profile", err);
       return;
     }
     setUser({ ...user, ...patch });
